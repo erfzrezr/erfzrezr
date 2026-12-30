@@ -1,0 +1,185 @@
+# ---------------------------------------------------------------------------
+# update-readme.yml - stamp a "last updated" date into the profile README and
+# refresh its contribution chart
+#
+# Self-contained by design. It uses actions/checkout, plain shell steps, one
+# Python script from this folder (standard library only) and the built-in
+# GITHUB_TOKEN. No third-party action, no secret, nothing to trust beyond
+# GitHub's own first-party action.
+#
+# CONTRACT WITH README.md
+# -----------------------
+# The README must contain these two marker comments, each alone on its own line:
+#
+#     <!-- LAST_UPDATED:START -->
+#     <sub>Last updated: 2026-01-01</sub>
+#     <!-- LAST_UPDATED:END -->
+#
+# Everything between the markers is replaced with a single stamp line. The stamp step
+# logs a warning and leaves README.md alone when the file is absent, when either marker
+# is missing, when both markers share one line, when either marker appears more than
+# once, or when the end marker precedes the start marker. The chart is still refreshed.
+#
+# THE CHART
+# ---------
+# update_chart.py reads the repository owner's contribution calendar from GitHub's
+# GraphQL API and rewrites the marked parts of assets/contrib-dark.svg and
+# assets/contrib-light.svg. It checks the answer first and writes only numbers,
+# dates and month names worked out from it. If it fails, the chart
+# keeps its last good data, the stamp is still committed, and the last step then fails
+# the run, so that a broken chart does not go unnoticed.
+#
+# IDEMPOTENCE
+# -----------
+# The stamp has day granularity and the chart depends only on the calendar. When
+# neither the date nor the calendar has changed since the last run, the files are
+# byte-identical, nothing is staged, and the job exits without committing. The stamp
+# and the chart share one commit, so a scheduled day adds at most one. Empty commits
+# are never created.
+# ---------------------------------------------------------------------------
+
+name: update-readme
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 22:23 UTC: late in the day, so the newest square holds most of its day.
+    - cron: "23 22 * * *"
+
+# Least privilege: one commit to this repository, nothing else.
+permissions:
+  contents: write
+
+# Serialise runs so a scheduled run and a manual run cannot race on a push.
+concurrency:
+  group: update-readme-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stamp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+        with:
+          # Full history is not needed; a single commit is enough to commit on top of.
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Rewrite the stamp between the markers
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          readme="README.md"
+          start='<!-- LAST_UPDATED:START -->'
+          end='<!-- LAST_UPDATED:END -->'
+
+          if [ ! -f "$readme" ]; then
+            echo "::warning::README.md not found at the repository root. Nothing to stamp."
+            exit 0
+          fi
+
+          if ! grep -qF "$start" "$readme"; then
+            echo "::warning::marker $start not found in README.md. Nothing to stamp."
+            exit 0
+          fi
+
+          if ! grep -qF "$end" "$readme"; then
+            echo "::warning::marker $end not found in README.md. Nothing to stamp."
+            exit 0
+          fi
+
+          # Guard against both markers sitting on the same line, which the awk
+          # pass below cannot handle correctly.
+          if grep -F "$start" "$readme" | grep -qF "$end"; then
+            echo "::warning::both markers are on the same line. Put each marker on its own line."
+            exit 0
+          fi
+
+          # Require exactly one of each marker. With a duplicate pair the awk pass
+          # below would treat the text between the two blocks as replaceable and
+          # delete it, so refuse rather than guess.
+          start_count=$(grep -cF "$start" "$readme" || true)
+          end_count=$(grep -cF "$end" "$readme" || true)
+          if [ "$start_count" -ne 1 ] || [ "$end_count" -ne 1 ]; then
+            echo "::warning::expected exactly one of each marker, found start=$start_count end=$end_count. Nothing to stamp."
+            exit 0
+          fi
+
+          # Require START before END. Reversed markers would make awk drop every line
+          # from START to end of file.
+          start_line=$(grep -nF "$start" "$readme" | cut -d: -f1)
+          end_line=$(grep -nF "$end" "$readme" | cut -d: -f1)
+          if [ "$start_line" -ge "$end_line" ]; then
+            echo "::warning::start marker is on line $start_line, end marker on line $end_line. Order them start-then-end. Nothing to stamp."
+            exit 0
+          fi
+
+          stamp="<sub>Last updated: $(date -u '+%Y-%m-%d')</sub>"
+
+          # Copy the file, replacing everything strictly between the markers with
+          # the single stamp line. The markers themselves are preserved.
+          awk -v s="$start" -v e="$end" -v stamp="$stamp" '
+            index($0, s) { print; print stamp; inside = 1; next }
+            index($0, e) { inside = 0 }
+            inside       { next }
+                         { print }
+          ' "$readme" > README.md.stamped
+
+          # The rewrite must preserve both markers. If it did not, awk misbehaved and
+          # the original file is left untouched.
+          if ! grep -qF "$start" README.md.stamped || ! grep -qF "$end" README.md.stamped; then
+            echo "::error::the rewrite lost a marker. README.md was not modified."
+            rm -f README.md.stamped
+            exit 1
+          fi
+
+          mv README.md.stamped "$readme"
+
+          echo "stamp is now: $stamp"
+
+      - name: Refresh the contribution chart
+        id: chart
+        # A failure here must not hold back the stamp. The last step reports it.
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The login comes from GITHUB_REPOSITORY_OWNER, which the runner sets.
+          python3 .github/workflows/update_chart.py
+
+      - name: Commit and push if anything changed
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Only these three files are ever staged.
+          for file in README.md assets/contrib-dark.svg assets/contrib-light.svg; do
+            if [ -f "$file" ]; then
+              git add -- "$file"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo "The stamp and the chart are already current. No commit needed."
+            exit 0
+          fi
+
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore(readme): refresh date stamp and contribution chart [skip ci]"
+          # Plain push. Never force, never rebase over someone else's work: if a
+          # human pushed in the last few seconds this fails and the next
+          # scheduled run picks it up.
+          git push
+
+      - name: Fail the run if the chart was not refreshed
+        if: steps.chart.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "::error::the contribution chart was not refreshed. It keeps its last good data. See the chart step above."
+          exit 1
