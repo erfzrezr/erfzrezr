@@ -254,5 +254,5 @@ AI and machine learning I work with:
 <sub>No trackers, no third-party widgets.</sub>
 
 <!-- LAST_UPDATED:START -->
-<sub>Last updated: 2026-12-31</sub>
+<sub>Last updated: 2027-01-01</sub>
 <!-- LAST_UPDATED:END -->
